@@ -78,9 +78,15 @@ function getFontsFromExternalAgent() {
 	return cachedAgentFontsJson;
 }
 
+const ALLOWED_ORIGINS = new Set([
+	'https://www.figma.com',
+	'https://figma.com',
+	'https://staging.figma.com',
+]);
+
 function writeAgentCorsHeaders(res, req) {
 	const origin = req?.headers?.origin;
-	if (origin && (origin === 'https://www.figma.com' || origin === 'https://staging.figma.com')) {
+	if (origin && ALLOWED_ORIGINS.has(origin)) {
 		res.setHeader('Access-Control-Allow-Origin', origin);
 	} else {
 		res.setHeader('Access-Control-Allow-Origin', 'https://www.figma.com');
@@ -96,12 +102,6 @@ function sendAgentJson(res, statusCode, payload, req) {
 	res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
 	res.end(payload);
 }
-
-const ALLOWED_ORIGINS = new Set([
-	'https://www.figma.com',
-	'https://figma.com',
-	'https://staging.figma.com',
-]);
 
 // only figma.com pages may ask the helper to launch things
 function isAllowedOrigin(req) {
@@ -125,7 +125,9 @@ function toFigmaDeepLink(targetUrl) {
 	} catch (_err) {
 		return null;
 	}
-	if (parsed.protocol === 'figma:') return parsed.href;
+	if (parsed.protocol === 'figma:' && parsed.href.startsWith('figma://')) {
+		return parsed.href;
+	}
 	if (
 		parsed.protocol === 'https:' &&
 		['www.figma.com', 'figma.com', 'staging.figma.com'].includes(parsed.hostname) &&
