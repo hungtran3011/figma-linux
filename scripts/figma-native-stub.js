@@ -78,9 +78,15 @@ function getFontsFromExternalAgent() {
 	return cachedAgentFontsJson;
 }
 
+const ALLOWED_ORIGINS = new Set([
+	'https://www.figma.com',
+	'https://figma.com',
+	'https://staging.figma.com',
+]);
+
 function writeAgentCorsHeaders(res, req) {
 	const origin = req?.headers?.origin;
-	if (origin && (origin === 'https://www.figma.com' || origin === 'https://staging.figma.com')) {
+	if (origin && ALLOWED_ORIGINS.has(origin)) {
 		res.setHeader('Access-Control-Allow-Origin', origin);
 	} else {
 		res.setHeader('Access-Control-Allow-Origin', 'https://www.figma.com');
@@ -97,11 +103,48 @@ function sendAgentJson(res, statusCode, payload, req) {
 	res.end(payload);
 }
 
+// only figma.com pages may ask the helper to launch things
+function isAllowedOrigin(req) {
+	const origin = req?.headers?.origin;
+	return typeof origin === 'string' && ALLOWED_ORIGINS.has(origin);
+}
+
+// reject DNS-rebinding requests
+function isAllowedHost(req, port) {
+	const host = String(req?.headers?.host || '').toLowerCase();
+	return host === `127.0.0.1:${port}` || host === `localhost:${port}` || host === `[::1]:${port}`;
+}
+
+// convert Figma web URL into a figma:// deep link, returns null for anything else
+function toFigmaDeepLink(targetUrl) {
+	if (!targetUrl || typeof targetUrl !== 'string' || targetUrl.length > 4096) return null;
+	if (/[\u0000-\u001f\u007f]/.test(targetUrl)) return null;
+	let parsed;
+	try {
+		parsed = new URL(targetUrl);
+	} catch (_err) {
+		return null;
+	}
+	if (parsed.protocol === 'figma:' && parsed.href.startsWith('figma://')) {
+		return parsed.href;
+	}
+	if (
+		parsed.protocol === 'https:' &&
+		['www.figma.com', 'figma.com', 'staging.figma.com'].includes(parsed.hostname) &&
+		!parsed.username &&
+		!parsed.password &&
+		!parsed.port
+	) {
+		return `figma://${parsed.pathname.replace(/^\/+/, '')}${parsed.search}${parsed.hash}`;
+	}
+	return null;
+}
+
 function openFigmaUrl(targetUrl) {
-	if (!targetUrl || typeof targetUrl !== 'string') return false;
-	let urlToOpen = targetUrl;
-	if (urlToOpen.startsWith('http://') || urlToOpen.startsWith('https://')) {
-		urlToOpen = urlToOpen.replace(/^https?:\/\/(?:www\.|staging\.)?figma\.com\//, 'figma://');
+	const urlToOpen = toFigmaDeepLink(targetUrl);
+	if (!urlToOpen) {
+		console.warn('[figma-native-stub] Refusing to open non-Figma URL');
+		return false;
 	}
 	try {
 		const child = spawn('xdg-open', [urlToOpen], {
@@ -168,6 +211,11 @@ function startBuiltInFontAgent() {
 	const hostname = bindUrl.hostname || '127.0.0.1';
 	const port = Number(bindUrl.port || 44950);
 	const server = http.createServer(async (req, res) => {
+		if (!isAllowedHost(req, port)) {
+			res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+			res.end(JSON.stringify({ error: 'forbidden host' }));
+			return;
+		}
 		writeAgentCorsHeaders(res, req);
 		if (req.method === 'OPTIONS') {
 			res.writeHead(204);
@@ -185,6 +233,12 @@ function startBuiltInFontAgent() {
 		} else if (pathname === '/figma/desktop/can-open-url' || pathname === '/desktop/can-open-url') {
 			sendAgentJson(res, 200, JSON.stringify({ canOpen: true }), req);
 		} else if (pathname === '/figma/desktop/open-url' || pathname === '/desktop/open-url') {
+			// CORS only hides the response, it does not stop the request from being sent
+			// require an explicit figma.com origin
+			if (!isAllowedOrigin(req)) {
+				sendAgentJson(res, 403, JSON.stringify({ error: 'forbidden origin' }), req);
+				return;
+			}
 			let targetUrl = reqUrl.searchParams.get('url') || '';
 			if (req.method === 'POST') {
 				try {
@@ -205,8 +259,11 @@ function startBuiltInFontAgent() {
 				} catch (_err) {}
 			}
 			if (targetUrl) {
-				openFigmaUrl(targetUrl);
-				sendAgentJson(res, 200, JSON.stringify({ opened: true }), req);
+				if (openFigmaUrl(targetUrl)) {
+					sendAgentJson(res, 200, JSON.stringify({ opened: true }), req);
+				} else {
+					sendAgentJson(res, 400, JSON.stringify({ error: 'unsupported url' }), req);
+				}
 			} else {
 				sendAgentJson(res, 400, JSON.stringify({ error: 'missing url' }), req);
 			}
